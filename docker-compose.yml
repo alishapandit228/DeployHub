@@ -1,0 +1,79 @@
+name: deployhub
+x-platform: &platform
+  build: {context: ., dockerfile: infrastructure/platform.Dockerfile, target: api}
+  environment: &env
+    DATABASE_URL: postgresql+psycopg://deployhub:${DB_PASSWORD:?run scripts/configure.py}@db/deployhub
+    BROKER_URL: redis://broker:6379/0
+    TRUSTED_REPOSITORIES: ${TRUSTED_REPOSITORIES:-}
+    GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+    GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+    GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+    GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+    JWT_SECRET: ${JWT_SECRET:?run scripts/configure.py}
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY:?run scripts/configure.py}
+  networks: [control]
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: deployhub
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes: [db:/var/lib/postgresql/data]
+    networks: [control]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deployhub"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  broker:
+    image: valkey/valkey:8-alpine
+    networks: [control]
+  migrate:
+    <<: *platform
+    command: alembic upgrade head
+    depends_on:
+      db: {condition: service_healthy}
+  api:
+    <<: *platform
+    networks: [control,outbound]
+    command: uvicorn backend.api:app --host 0.0.0.0 --port 8000
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      broker: {condition: service_started}
+  worker: &worker
+    <<: *platform
+    build: {context: ., dockerfile: infrastructure/platform.Dockerfile, target: worker}
+    command: celery -A worker.tasks:jobs worker -B --concurrency=1 --loglevel=INFO
+    volumes: [/var/run/docker.sock:/var/run/docker.sock, caddyadmin:/admin]
+    networks: [control, outbound]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_started}
+      broker: {condition: service_started}
+  operations:
+    <<: *worker
+    command: celery -A worker.tasks:jobs worker -Q operations --concurrency=1 --loglevel=INFO
+  frontend:
+    build: ./frontend
+    networks: [control]
+  gateway:
+    image: caddy:2-alpine
+    container_name: deployhub-gateway
+    labels: {io.deployhub.gateway: "true"}
+    entrypoint: ["/bin/sh","-ec"]
+    command: ['if test -s /config/caddy/autosave.json; then exec caddy run --resume; else exec caddy run --config /etc/caddy/deployhub.json; fi']
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: [./infrastructure/caddy.json:/etc/caddy/deployhub.json:ro, caddyadmin:/admin, routes:/config]
+    networks: [control,outbound]
+volumes:
+  db:
+  routes:
+  caddyadmin:
+networks:
+  control:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.234.0/24}]
+  outbound:
+    ipam:
+      config: [{subnet: 172.29.235.0/24}]
